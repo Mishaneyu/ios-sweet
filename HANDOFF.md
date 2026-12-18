@@ -16,6 +16,13 @@ test loop, bootloader rules) and `docs/ios-sweet/NOTES.md` (history of every ker
   gpio119 1.8 V enable; panel 1440x3120 DSC cmd mode, lm-split 720/720; vol down PM8150 GPIO7.
 - **Guessed, to check on the phone**: splash buffer base (0x9c000000), one vs two pipes, low-bank end,
   gpio119 in the SOUTH tile, ldoa17 vote working, GPIO7 enabled by firmware.
+- **Test 1 observed (2026-12-18, `shim-hotdog-diag-v0.img`)**: FB base 0x9c000000, sspp 0 (VIG0), 1440x3120,
+  stride 5760, fmt 0x237ff; SDE cmd=0 pp=-1 ctl=0 autoref=0 (no tear check running, yet everything drawn shows:
+  ABL leaves the panel refreshing continuously); WDT already off; MIDR 0x51df805e. ABL `/memory`:
+  0x80000000+955 MB (to 0xbbb00000), 0xc0000000+3 GB, 0x180000000+4 GB (RAM 0xc0000000-0x280000000 contiguous).
+  Empty ramdisk at 0x856fe000. UFS probe OK: LU0 4K blocks, last LBA 0x3a907ff; userdata 53263 MiB,
+  esp 286 MiB, win 168067 MiB. So the 0154 guesses (splash, pool ranges up to 0x270000000) hold.
+  xnu CI for 0154: success (run 50248212709).
 - **Next**: test 1 = `fastboot boot` of the shim alone (diagnostics, writes nothing); then the
   `xnu` CI kernel for `0154` with the phone's a640 firmware; root partition only after the user confirms.
 
