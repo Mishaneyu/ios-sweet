@@ -23,6 +23,11 @@ test loop, bootloader rules) and `docs/ios-sweet/NOTES.md` (history of every ker
   Empty ramdisk at 0x856fe000. UFS probe OK: LU0 4K blocks, last LBA 0x3a907ff; userdata 53263 MiB,
   esp 286 MiB, win 168067 MiB. So the 0154 guesses (splash, pool ranges up to 0x270000000) hold.
   xnu CI for 0154: success (run 50248212709).
+- **Test 2 observed (2026-12-18, `shim-hotdog-xnu-v1.img`, CI kernel 0154, no rd=)**: XNU boots: 8/8 CPUs via
+  PSCI (entry_pa 0x1015c1000), PM8150 RTC, AppleARMBacklight, `AppleCLCD 1440x3120 stride 5760 at 0x9c000000`,
+  surface 1125x2438 (direct=1), AMFI/Sandbox stand-ins, HFS, Skywalk self-tests, then `Waiting on ... Apple_HFS`.
+  GPU/keys/touch did not run: they start from sweet_ufs_init only once `ufsroot` is found.
+  v2 = same with `rd=ufsroot0 ufsroot=rawdump` (read-only, sweetlog=0) to start them without a new partition.
 - **Next**: test 1 = `fastboot boot` of the shim alone (diagnostics, writes nothing); then the
   `xnu` CI kernel for `0154` with the phone's a640 firmware; root partition only after the user confirms.
 
