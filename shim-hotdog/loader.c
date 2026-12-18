@@ -13,6 +13,7 @@
 #include "loader.h"
 #include "adtfix.h"
 #include "sde.h"
+#include "ufs.h"
 
 /* payload v1 / boot_args for xnu-8796 (iOS 16): 608-byte boot line; v2 for xnu-12377 (iOS 26): 1024 */
 #define BOOT_LINE_LENGTH_V1	608
@@ -114,6 +115,52 @@ static char *put_str(char *o, const char *s)
 	return o;
 }
 
+/*
+ * hotdog: OnePlus ABL crashes on big ramdisks, so the payload can instead sit
+ * in its own GPT partition ("iospayload", written with fastboot flash). It is
+ * read (read-only) into RAM below XNU's range; 0xc0000000 is RAM on the
+ * 7T Pro and only becomes GPU pool after XNU is up.
+ */
+#define PAYLOAD_PART		"iospayload"
+#define PAYLOAD_STAGE		0xc0000000UL
+#define PAYLOAD_STAGE_MAX	(512UL << 20)
+
+static const char *payload_from_part(uint64_t *start, uint64_t *end)
+{
+	uint64_t first, last;
+	int err = ufs_find_part(PAYLOAD_PART, &first, &last);
+	if (err) {
+		con_hex("PAYPART", (uint32_t)-err);
+		return "no SWEETXNU payload (ramdisk or iospayload)";
+	}
+	con_hex2("PAYPART", "lba=", (uint32_t)first, "blocks=", (uint32_t)(last - first + 1));
+	/* Header, boot line and segment table fit in the first 16K. */
+	if (ufs_read(first, 4, PAYLOAD_STAGE))
+		return "iospayload read error";
+	const struct payload *p = (const struct payload *)PAYLOAD_STAGE;
+	if (!magic_ok(p->magic))
+		return "iospayload: no SWEETXNU payload";
+	if (p->version != 1 && p->version != 2)
+		return "iospayload: bad payload header";
+	const int line_len = p->version == 1 ? BOOT_LINE_LENGTH_V1 : BOOT_LINE_LENGTH_V2;
+	if (0x48 + line_len + (uint64_t)p->nsegs * sizeof(struct payload_seg) > 4 * 4096)
+		return "iospayload: segment table too big";
+	const struct payload_seg *segs = (const struct payload_seg *)(PAYLOAD_STAGE + 0x48 + line_len);
+	uint64_t size = p->adt_off + p->adt_size;
+	for (uint32_t i = 0; i < p->nsegs; i++)
+		if (segs[i].file_off + segs[i].file_size > size)
+			size = segs[i].file_off + segs[i].file_size;
+	uint64_t blocks = (size + 4095) / 4096;
+	if (size > PAYLOAD_STAGE_MAX || blocks > last - first + 1)
+		return "iospayload: payload larger than the partition";
+	if (ufs_read(first, blocks, PAYLOAD_STAGE))
+		return "iospayload read error";
+	con_hex2("PAYPART", "read MiB=", (uint32_t)(size >> 20), "at=", PAYLOAD_STAGE >> 16);
+	*start = PAYLOAD_STAGE;
+	*end = PAYLOAD_STAGE + size;
+	return 0;
+}
+
 const char *loader_boot(uintptr_t dtb, const struct sde_fb *fb)
 {
 	uint64_t rd_start, rd_end;
@@ -124,8 +171,12 @@ const char *loader_boot(uintptr_t dtb, const struct sde_fb *fb)
 	con_hex2("INITRD", "lo=", rd_start, "hi=", rd_end);
 
 	const struct payload *p = (const struct payload *)rd_start;
-	if (!magic_ok(p->magic))
-		return "no SWEETXNU payload";
+	if (rd_end - rd_start < 0x48 || !magic_ok(p->magic)) {
+		const char *why = payload_from_part(&rd_start, &rd_end);
+		if (why)
+			return why;
+		p = (const struct payload *)rd_start;
+	}
 	if ((p->version != 1 && p->version != 2) || (p->adt_off & 7) || (rd_start & 7))
 		return "bad payload header";
 	const int line_len = p->version == 1 ? BOOT_LINE_LENGTH_V1 : BOOT_LINE_LENGTH_V2;

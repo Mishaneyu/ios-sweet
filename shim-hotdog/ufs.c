@@ -264,3 +264,87 @@ void test_ufs(void)
 		return;
 	list_partitions(elba, nent);
 }
+
+/*
+ * Read-only partition access for the loader (payload in a GPT partition):
+ * take the host over quietly, find a partition on LUN 0 by name, read it.
+ * Still no SCSI WRITE anywhere in this file.
+ */
+static int ufs_ready;
+
+static int ufs_take_over(void)
+{
+	if (ufs_ready)
+		return 0;
+	uint32_t hcs = ufs_rd(REG_HCS), hce = ufs_rd(REG_HCE);
+	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY) || ufs_rd(REG_UTRLDBR))
+		return -1;
+	ufs_wr(REG_UTRLRSR, 0);
+	uintptr_t list = (uintptr_t)utrl;
+	ufs_wr(REG_UTRLBA, (uint32_t)list);
+	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
+	ufs_wr(REG_UTRLRSR, 1);
+	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32) ||
+	    !(ufs_rd(REG_UTRLRSR) & 1))
+		return -2;
+	static const uint8_t tur[6] = { 0x00 };
+	uint32_t ocs, st, rc = 1;
+	for (int i = 0; i < 3 && rc; i++)
+		rc = scsi(0, tur, sizeof(tur), 0, 0, &ocs, &st);
+	if (rc)
+		return -3;
+	ufs_ready = 1;
+	return 0;
+}
+
+int ufs_find_part(const char *want, uint64_t *first, uint64_t *last)
+{
+	static uint8_t ents[128 * 128] __attribute__((aligned(4096)));
+	int err = ufs_take_over();
+	if (err)
+		return err;
+	if (read_blocks(1, 1, data))
+		return -4;
+	if (data[0] != 'E' || data[1] != 'F' || data[2] != 'I' || data[3] != ' ')
+		return -5;
+	uint32_t nent = data[80] | data[81] << 8 | data[82] << 16, esz = data[84] | data[85] << 8;
+	uint32_t elba = data[72] | data[73] << 8;
+	if (esz != 128 || nent > 128 || !nent)
+		return -6;
+	if (read_blocks(elba, (nent * 128 + BLOCK - 1) / BLOCK, ents))
+		return -7;
+	for (uint32_t i = 0; i < nent; i++) {
+		const uint8_t *e = ents + i * 128;
+		int c = 0;
+		for (; c < 36; c++) {
+			uint8_t ch = e[56 + 2 * c];
+			if (ch != (uint8_t)want[c] || e[57 + 2 * c])
+				break;
+			if (!ch)
+				break;
+		}
+		if (c < 36 && want[c] == 0 && e[56 + 2 * c] == 0) {
+			*first = le64(e + 32);
+			*last = le64(e + 40);
+			return *first ? 0 : -8;
+		}
+	}
+	return -9;
+}
+
+/* Read count 4K blocks from lba to dst (physical), 64 blocks (one 256K PRDT) at a time. */
+int ufs_read(uint64_t lba, uint64_t count, uintptr_t dst)
+{
+	int err = ufs_take_over();
+	if (err)
+		return err;
+	while (count) {
+		uint32_t n = count > 64 ? 64 : (uint32_t)count;
+		if (lba > 0xffffffffULL || read_blocks((uint32_t)lba, n, (void *)dst))
+			return -10;
+		lba += n;
+		count -= n;
+		dst += (uintptr_t)n * BLOCK;
+	}
+	return 0;
+}
