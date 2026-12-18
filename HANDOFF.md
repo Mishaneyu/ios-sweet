@@ -28,6 +28,14 @@ test loop, bootloader rules) and `docs/ios-sweet/NOTES.md` (history of every ker
   surface 1125x2438 (direct=1), AMFI/Sandbox stand-ins, HFS, Skywalk self-tests, then `Waiting on ... Apple_HFS`.
   GPU/keys/touch did not run: they start from sweet_ufs_init only once `ufsroot` is found.
   v2 = same with `rd=ufsroot0 ufsroot=rawdump` (read-only, sweetlog=0) to start them without a new partition.
+- **Test 3 observed (2026-12-18, `shim-hotdog-xnu-v2.img`, rd=ufsroot0 ufsroot=rawdump, read-only)**:
+  GPU: GMU fw c424dfff `babeface BOOTED`, HFI perf vote, SMMU cb0/cb1, `zap: auth and reset rc 0 r1 0` (OnePlus
+  zap at 0x99515000 accepted), ring secure mode off, `bring-up done, GPU ready in 292 ms`.
+  Touch: SE17 GSI-only -> bit-bang on 55/56 (bus idle sda=1 scl=1); RPMh ldoa17 3008 mV vote err=0;
+  `s6sy761@0x48 id 53 45 37, boot 0x20 (app)`, first event 09 00 10 00 (status), sense on + clear stack OK,
+  selected S6SY761 1440x3120 poll 10 ms. Coordinates not exercised yet (needs the UI).
+  Keys: pon-apid 249, gpio6-apid 262 enabled (en 0x80); the gpio7 line was not in the photos.
+  USB DWC3 up. Root mount fails as expected (rawdump is not HFS). Next: shrink WINONEPLUS, create iosroot.
 - **Next**: test 1 = `fastboot boot` of the shim alone (diagnostics, writes nothing); then the
   `xnu` CI kernel for `0154` with the phone's a640 firmware; root partition only after the user confirms.
 
