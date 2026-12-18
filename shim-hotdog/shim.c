@@ -14,6 +14,8 @@
 #include "board.h"
 #include "sde.h"
 #include "fdt.h"
+#include "keys.h"
+#include "android.h"
 
 #define GICR_SIZE		0x100000UL
 #define GICR_PE_SIZE		0x20000UL
@@ -456,6 +458,121 @@ static void show_previous_log(void)
 	con_scale(3);
 }
 
+
+/*
+ * hotdog boot menu. Volume up/down move, power starts; after 10 s without a
+ * key the highlighted entry starts. Read-only until an entry is chosen.
+ */
+enum { M_OOS, M_A2, M_IOS, M_WIN, M_DIAG, M_FASTBOOT, M_N };
+
+static const char *menu_name(int i)
+{
+	switch (i) {
+	case M_OOS:	return "OxygenOS 11  (Android 1)";
+	case M_A2:	return "crDroid 12   (Android 2)";
+	case M_IOS:	return "iOS 26";
+	case M_WIN:	return "Windows 11";
+	case M_DIAG:	return "Diagnostics";
+	default:	return "Reboot to fastboot";
+	}
+}
+
+static int part_exists(const char *name)
+{
+	unsigned lun;
+	uint64_t a, b;
+	return !ufs_find_part_any(name, &lun, &a, &b);
+}
+
+/* Android 1's boot image: boot_a, unless the menu itself was flashed there (then boot_b). */
+static const char *oos_boot_part(void)
+{
+	uint32_t ks = 0;
+	if (!android_kernel_size("boot_a", &ks) && ks > (8u << 20))
+		return "boot_a";
+	return "boot_b";
+}
+
+static void menu_draw(int sel, const int *ok, int secs)
+{
+	con_clear(0xff000010U);
+	con_skip();
+	con_text("  OnePlus 7T Pro", CYAN);
+	con_skip();
+	for (int i = 0; i < M_N; i++) {
+		char line[48];
+		const char *n = menu_name(i);
+		int k = 0;
+		line[k++] = ' ';
+		line[k++] = i == sel ? '>' : ' ';
+		line[k++] = ' ';
+		while (*n && k < 40)
+			line[k++] = *n++;
+		if (!ok[i]) {
+			const char *t = " (none)";
+			while (*t && k < 47)
+				line[k++] = *t++;
+		}
+		line[k] = 0;
+		con_text(line, !ok[i] ? GREY : i == sel ? GREEN : WHITE);
+		con_skip();
+	}
+	con_skip();
+	char t[40] = "  Vol +/- move, Power starts  (  s)";
+	if (secs >= 0) {
+		t[32] = '0' + (secs / 10) % 10;
+		t[33] = '0' + secs % 10;
+	} else {
+		t[31] = ' ';
+		t[32] = ' ';
+		t[33] = ' ';
+		t[34] = ' ';
+	}
+	con_text(t, GREY);
+	con_flush_now();
+}
+
+static int boot_menu(void)
+{
+	int ok[M_N];
+	ok[M_OOS] = part_exists("boot_a");
+	ok[M_A2] = part_exists("boot2");
+	ok[M_IOS] = part_exists("iospayload");
+	ok[M_WIN] = part_exists("uefi");
+	ok[M_DIAG] = 1;
+	ok[M_FASTBOOT] = 1;
+	if (keys_init())
+		return M_IOS;		/* no keys: the old behaviour */
+
+	int sel = M_OOS, secs = 10, armed = 0;
+	uint64_t hz = rsr("cntfrq_el0"), next = now() + hz;
+	unsigned prev = keys_read();
+	menu_draw(sel, ok, secs);
+	for (;;) {
+		unsigned k = keys_read(), press = k & ~prev;
+		prev = k;
+		if (!k)
+			armed = 1;	/* ignore keys still held from power-on */
+		if (armed && press) {
+			secs = -1;
+			if (press & KEY_UP)
+				sel = (sel + M_N - 1) % M_N;
+			else if (press & KEY_DOWN)
+				sel = (sel + 1) % M_N;
+			else if ((press & KEY_POWER) && ok[sel])
+				return sel;
+			menu_draw(sel, ok, secs);
+		}
+		if (secs >= 0 && now() >= next) {
+			next += hz;
+			if (--secs < 0)
+				return sel;
+			menu_draw(sel, ok, secs);
+		}
+		delay_ms(20);
+	}
+}
+
 /* hotdog: ABL's RAM ranges, to check the GPU pool and XNU ranges against. */
 static void show_mem(uint64_t a, uint64_t s, void *arg)
 {
@@ -482,6 +599,36 @@ void shim_main(uint64_t dtb)
 
 	stage = "prevlog";
 	show_previous_log();
+	stage = "menu";
+	con_scale(4);
+	int choice = boot_menu();
+	con_scale(3);
+	if (choice == M_OOS || choice == M_A2) {
+		con_clear(0xff000010U);
+		con_skip();
+		const char *why = android_boot(dtb, choice == M_OOS ? oos_boot_part() : "boot2");
+		con_str("ANDROID", why);
+		reset(20);
+	}
+	if (choice == M_WIN) {
+		con_clear(0xff000010U);
+		con_str("WINDOWS", "UEFI loader not built yet");
+		reset(20);
+	}
+	if (choice == M_FASTBOOT) {
+		wr32(IMEM_RESTART_REASON, RESTART_BOOTLOADER);
+		__asm__ volatile("dsb sy" ::: "memory");
+		smc(PSCI_SYSTEM_RESET, 0, 0, 0);
+	}
+	if (choice == M_IOS) {
+		con_clear(0xff000010U);
+		con_skip();
+		con_str("SHIM", "starting iOS 26");
+		const char *why = loader_boot(dtb, &fb);
+		con_str("LOADER", why);
+		reset(20);
+	}
+
 	stage = "loader";
 	con_clear(RED);
 	con_str("SHIM", BOARD_NAME);
@@ -502,8 +649,10 @@ void shim_main(uint64_t dtb)
 	}
 	con_skip();
 	delay_ms(3000);	/* readable on a phone camera */
-	const char *why = loader_boot(dtb, &fb);
-	con_str("LOADER", why);
+	if (choice != M_DIAG) {
+		const char *why = loader_boot(dtb, &fb);
+		con_str("LOADER", why);
+	}
 	con_skip();
 
 	/* No payload: probe the internal UFS while the MMU is still off. */

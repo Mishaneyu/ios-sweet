@@ -135,11 +135,19 @@ static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *bu
 	return *status_out ? 4 : 0;
 }
 
-static uint32_t read_blocks(uint32_t lba, uint32_t count, void *buf)
+static uint32_t read_blocks_lun(uint8_t lun, uint32_t lba, uint32_t count, void *buf)
 {
 	uint8_t cdb[10] = { 0x28, 0, lba >> 24, lba >> 16, lba >> 8, lba, 0, count >> 8, count, 0 };
-	uint32_t ocs, st;
-	return scsi(0, cdb, sizeof(cdb), buf, count * BLOCK, &ocs, &st);
+	uint32_t ocs, st, rc = 1;
+	/* The first command to a LUN may report a unit attention: retry. */
+	for (int i = 0; i < 3 && rc; i++)
+		rc = scsi(lun, cdb, sizeof(cdb), buf, count * BLOCK, &ocs, &st);
+	return rc;
+}
+
+static uint32_t read_blocks(uint32_t lba, uint32_t count, void *buf)
+{
+	return read_blocks_lun(0, lba, count, buf);
 }
 
 static uint64_t le64(const uint8_t *p)
@@ -297,13 +305,36 @@ static int ufs_take_over(void)
 	return 0;
 }
 
+static int find_on_lun(uint8_t lun, const char *want, uint64_t *first, uint64_t *last);
+
 int ufs_find_part(const char *want, uint64_t *first, uint64_t *last)
+{
+	return find_on_lun(0, want, first, last);
+}
+
+/* Any LUN (0..5): boot_a/boot_b, recovery_* and friends are not on LUN 0. */
+int ufs_find_part_any(const char *want, unsigned *lun, uint64_t *first, uint64_t *last)
+{
+	int err = -9;
+	for (unsigned l = 0; l < 6; l++) {
+		err = find_on_lun((uint8_t)l, want, first, last);
+		if (!err) {
+			*lun = l;
+			return 0;
+		}
+		if (err > -4)	/* host not usable: no point trying other LUNs */
+			return err;
+	}
+	return err;
+}
+
+static int find_on_lun(uint8_t lun, const char *want, uint64_t *first, uint64_t *last)
 {
 	static uint8_t ents[128 * 128] __attribute__((aligned(4096)));
 	int err = ufs_take_over();
 	if (err)
 		return err;
-	if (read_blocks(1, 1, data))
+	if (read_blocks_lun(lun, 1, 1, data))
 		return -4;
 	if (data[0] != 'E' || data[1] != 'F' || data[2] != 'I' || data[3] != ' ')
 		return -5;
@@ -311,7 +342,7 @@ int ufs_find_part(const char *want, uint64_t *first, uint64_t *last)
 	uint32_t elba = data[72] | data[73] << 8;
 	if (esz != 128 || nent > 128 || !nent)
 		return -6;
-	if (read_blocks(elba, (nent * 128 + BLOCK - 1) / BLOCK, ents))
+	if (read_blocks_lun(lun, elba, (nent * 128 + BLOCK - 1) / BLOCK, ents))
 		return -7;
 	for (uint32_t i = 0; i < nent; i++) {
 		const uint8_t *e = ents + i * 128;
@@ -335,12 +366,17 @@ int ufs_find_part(const char *want, uint64_t *first, uint64_t *last)
 /* Read count 4K blocks from lba to dst (physical), 64 blocks (one 256K PRDT) at a time. */
 int ufs_read(uint64_t lba, uint64_t count, uintptr_t dst)
 {
+	return ufs_read_lun(0, lba, count, dst);
+}
+
+int ufs_read_lun(unsigned lun, uint64_t lba, uint64_t count, uintptr_t dst)
+{
 	int err = ufs_take_over();
 	if (err)
 		return err;
 	while (count) {
 		uint32_t n = count > 64 ? 64 : (uint32_t)count;
-		if (lba > 0xffffffffULL || read_blocks((uint32_t)lba, n, (void *)dst))
+		if (lba > 0xffffffffULL || read_blocks_lun((uint8_t)lun, (uint32_t)lba, n, (void *)dst))
 			return -10;
 		lba += n;
 		count -= n;

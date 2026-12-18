@@ -146,3 +146,12 @@ unsigned con_page(const char *t, unsigned len, uint32_t fg)
 	return i;
 }
 int con_rows(void) { return ((int)con_h - 2 * MARGIN) / CH_H; }
+
+/* One line of free text in a colour (boot menu). */
+void con_text(const char *s, uint32_t fg)
+{
+	put_str(0, s, fg);
+	row++;
+}
+
+void con_flush_now(void) { flush(); }

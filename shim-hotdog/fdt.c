@@ -169,3 +169,59 @@ uint64_t fdt_mem_walk(uintptr_t fdt, uint64_t base, void (*cb)(uint64_t, uint64_
 		}
 	}
 }
+
+/*
+ * Overwrite a /chosen property in place, keeping its length (4 or 8 bytes).
+ * Used to point linux,initrd-start/end at the ramdisk the menu loaded.
+ */
+int fdt_chosen_set_u64(uintptr_t fdt, const char *prop, uint64_t v)
+{
+	if (!fdt || be32(fdt) != FDT_MAGIC)
+		return 0;
+	uintptr_t p = fdt + be32(fdt + 8);
+	uintptr_t strings = fdt + be32(fdt + 12);
+	int depth = 0, in_chosen = 0;
+
+	for (;;) {
+		uint32_t tok = be32(p);
+		p += 4;
+		switch (tok) {
+		case FDT_BEGIN_NODE: {
+			const char *name = (const char *)p;
+			depth++;
+			in_chosen = depth == 2 && streq(name, "chosen");
+			p = align4(skip_str(p));
+			break;
+		}
+		case FDT_END_NODE:
+			if (in_chosen)
+				return 0;
+			depth--;
+			break;
+		case FDT_PROP: {
+			uint32_t len = be32(p), nameoff = be32(p + 4);
+			uintptr_t val = p + 8;
+			if (in_chosen && streq((const char *)(strings + nameoff), prop)) {
+				volatile uint32_t *w = (volatile uint32_t *)val;
+				if (len == 4) {
+					if (v >> 32)
+						return 0;
+					w[0] = __builtin_bswap32((uint32_t)v);
+				} else if (len == 8) {
+					w[0] = __builtin_bswap32((uint32_t)(v >> 32));
+					w[1] = __builtin_bswap32((uint32_t)v);
+				} else {
+					return 0;
+				}
+				return 1;
+			}
+			p = align4(val + len);
+			break;
+		}
+		case FDT_NOP:
+			break;
+		default:
+			return 0;
+		}
+	}
+}
