@@ -31,5 +31,6 @@ int con_rows(void);
 void con_set_dry(int d);
 void con_text(const char *s, uint32_t fg);
 void con_flush_now(void);
+void con_line(int r, const char *s, uint32_t fg, int width);
 #define GREY	0xff808080U
 #define CYAN	0xff00e0ffU

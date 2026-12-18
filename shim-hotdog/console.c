@@ -155,3 +155,14 @@ void con_text(const char *s, uint32_t fg)
 }
 
 void con_flush_now(void) { flush(); }
+
+/* Rewrite one text row in place, padded to `width` columns (no full clear). */
+void con_line(int r, const char *s, uint32_t fg, int width)
+{
+	int saved = row;
+	row = r;
+	int col = put_str(0, s, fg);
+	while (col < width)
+		put_char(col++, ' ', fg);
+	row = saved;
+}

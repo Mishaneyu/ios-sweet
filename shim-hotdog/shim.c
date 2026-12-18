@@ -477,6 +477,9 @@ static const char *menu_name(int i)
 	}
 }
 
+/* Windows: Renegade's UEFI boot image (kernel unpacked) at 112 MiB into iospayload. */
+#define WIN_BLK	(112u * 256)
+
 static int part_exists(const char *name)
 {
 	unsigned lun;
@@ -493,42 +496,52 @@ static const char *oos_boot_part(void)
 	return "boot_b";
 }
 
-static void menu_draw(int sel, const int *ok, int secs)
+/*
+ * The framebuffer is uncached Device memory with the MMU off, so a full
+ * clear of the 1440x3120 panel takes ~2 s. Clear once, then rewrite only
+ * the rows that changed (each glyph cell paints its own background).
+ */
+#define MENU_W		30	/* columns, enough for the longest entry */
+#define MENU_ROW0	3	/* text row of the first entry */
+
+static void menu_entry(int i, int sel, const int *ok)
 {
-	con_clear(0xff000010U);
-	con_skip();
-	con_text("  OnePlus 7T Pro", CYAN);
-	con_skip();
-	for (int i = 0; i < M_N; i++) {
-		char line[48];
-		const char *n = menu_name(i);
-		int k = 0;
-		line[k++] = ' ';
-		line[k++] = i == sel ? '>' : ' ';
-		line[k++] = ' ';
-		while (*n && k < 40)
-			line[k++] = *n++;
-		if (!ok[i]) {
-			const char *t = " (none)";
-			while (*t && k < 47)
-				line[k++] = *t++;
-		}
-		line[k] = 0;
-		con_text(line, !ok[i] ? GREY : i == sel ? GREEN : WHITE);
-		con_skip();
+	char line[48];
+	const char *n = menu_name(i);
+	int k = 0;
+	line[k++] = ' ';
+	line[k++] = i == sel ? '>' : ' ';
+	line[k++] = ' ';
+	while (*n && k < 40)
+		line[k++] = *n++;
+	if (!ok[i]) {
+		const char *t = " (none)";
+		while (*t && k < 47)
+			line[k++] = *t++;
 	}
-	con_skip();
+	line[k] = 0;
+	con_line(MENU_ROW0 + 2 * i, line, !ok[i] ? GREY : i == sel ? GREEN : WHITE, MENU_W);
+}
+
+static void menu_footer(int secs)
+{
 	char t[40] = "  Vol +/- move, Power starts  (  s)";
 	if (secs >= 0) {
 		t[32] = '0' + (secs / 10) % 10;
 		t[33] = '0' + secs % 10;
 	} else {
-		t[31] = ' ';
-		t[32] = ' ';
-		t[33] = ' ';
-		t[34] = ' ';
+		t[30] = 0;
 	}
-	con_text(t, GREY);
+	con_line(MENU_ROW0 + 2 * M_N + 1, t, GREY, 35);
+}
+
+static void menu_draw_all(int sel, const int *ok, int secs)
+{
+	con_clear(0xff000010U);
+	con_line(1, "  OnePlus 7T Pro", CYAN, 0);
+	for (int i = 0; i < M_N; i++)
+		menu_entry(i, sel, ok);
+	menu_footer(secs);
 	con_flush_now();
 }
 
@@ -538,7 +551,7 @@ static int boot_menu(void)
 	ok[M_OOS] = part_exists("boot_a");
 	ok[M_A2] = part_exists("boot2");
 	ok[M_IOS] = part_exists("iospayload");
-	ok[M_WIN] = part_exists("uefi");
+	ok[M_WIN] = !android_kernel_size_at("iospayload", WIN_BLK, &(uint32_t){0});
 	ok[M_DIAG] = 1;
 	ok[M_FASTBOOT] = 1;
 	if (keys_init())
@@ -547,7 +560,7 @@ static int boot_menu(void)
 	int sel = M_OOS, secs = 10, armed = 0;
 	uint64_t hz = rsr("cntfrq_el0"), next = now() + hz;
 	unsigned prev = keys_read();
-	menu_draw(sel, ok, secs);
+	menu_draw_all(sel, ok, secs);
 	for (;;) {
 		unsigned k = keys_read(), press = k & ~prev;
 		prev = k;
@@ -555,19 +568,26 @@ static int boot_menu(void)
 			armed = 1;	/* ignore keys still held from power-on */
 		if (armed && press) {
 			secs = -1;
+			int old = sel;
 			if (press & KEY_UP)
 				sel = (sel + M_N - 1) % M_N;
 			else if (press & KEY_DOWN)
 				sel = (sel + 1) % M_N;
 			else if ((press & KEY_POWER) && ok[sel])
 				return sel;
-			menu_draw(sel, ok, secs);
+			if (old != sel) {
+				menu_entry(old, sel, ok);
+				menu_entry(sel, sel, ok);
+			}
+			menu_footer(secs);
+			con_flush_now();
 		}
 		if (secs >= 0 && now() >= next) {
 			next += hz;
 			if (--secs < 0)
 				return sel;
-			menu_draw(sel, ok, secs);
+			menu_footer(secs);
+			con_flush_now();
 		}
 		delay_ms(20);
 	}
@@ -612,7 +632,8 @@ void shim_main(uint64_t dtb)
 	}
 	if (choice == M_WIN) {
 		con_clear(0xff000010U);
-		con_str("WINDOWS", "UEFI loader not built yet");
+		con_skip();
+		con_str("WINDOWS", android_boot_at(dtb, "iospayload", WIN_BLK));
 		reset(20);
 	}
 	if (choice == M_FASTBOOT) {

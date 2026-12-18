@@ -49,10 +49,18 @@ static int is_android(const struct boot_hdr *h)
 /* Size check only: is the kernel in this boot image the (small) shim itself? */
 int android_kernel_size(const char *part, uint32_t *ksize)
 {
+	return android_kernel_size_at(part, 0, ksize);
+}
+
+int android_kernel_size_at(const char *part, uint32_t blk, uint32_t *ksize)
+{
 	unsigned lun;
 	uint64_t first, last;
 	if (ufs_find_part_any(part, &lun, &first, &last))
 		return -1;
+	if (first + blk > last)
+		return -1;
+	first += blk;
 	if (ufs_read_lun(lun, first, 1, STAGE))
 		return -2;
 	const struct boot_hdr *h = (const struct boot_hdr *)STAGE;
@@ -64,6 +72,12 @@ int android_kernel_size(const char *part, uint32_t *ksize)
 
 const char *android_boot(uintptr_t dtb, const char *part)
 {
+	return android_boot_at(dtb, part, 0);
+}
+
+/* As android_boot, for a boot image that starts `blk` 4K blocks into the partition. */
+const char *android_boot_at(uintptr_t dtb, const char *part, uint32_t blk)
+{
 	unsigned lun;
 	uint64_t first, last;
 	con_hex2("DTB", "at=", (uint32_t)dtb, "hi=", (uint32_t)(dtb >> 32));
@@ -71,6 +85,9 @@ const char *android_boot(uintptr_t dtb, const char *part)
 		return "ABL's device tree sits where the kernel goes";
 	if (ufs_find_part_any(part, &lun, &first, &last))
 		return "boot partition not found";
+	if (first + blk > last)
+		return "boot image offset past the partition";
+	first += blk;
 	con_hex2(part, "lun=", lun, "lba=", (uint32_t)first);
 	if (ufs_read_lun(lun, first, 1, STAGE))
 		return "boot image read error";
@@ -94,7 +111,14 @@ const char *android_boot(uintptr_t dtb, const char *part)
 	uint64_t image_size = *(volatile uint64_t *)(img + 16);
 	if (!image_size)
 		image_size = h->kernel_size;
-	uintptr_t kpa = KERNEL_BASE + text_offset;
+	/*
+	 * A text_offset that is itself a RAM address is a UEFI FD behind a
+	 * Linux header: its stub copies the FD there and jumps, so it can be
+	 * loaded anywhere.
+	 */
+	uintptr_t kpa = text_offset >= 0x80000000UL ? KERNEL_BASE : KERNEL_BASE + text_offset;
+	if (text_offset >= 0x80000000UL)
+		image_size = h->kernel_size;
 	if (kpa + image_size > RAMDISK_PA || RAMDISK_PA + h->ramdisk_size > STAGE)
 		return "kernel or ramdisk too big for the layout";
 	con_hex2("KERNEL", "size=", h->kernel_size, "text_off=", (uint32_t)text_offset);
