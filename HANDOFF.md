@@ -5,6 +5,21 @@ test loop, bootloader rules) and `docs/ios-sweet/NOTES.md` (history of every ker
 
 ## Start here (next session)
 
+### OnePlus 7T Pro (`hotdog`, HD1913) board port, kernel `0154` (2026-12-18), branch `ci/hotdog`
+- **Base**: `ci/g8s` (IOS-26-Hot on the LG G8S, same SM8150 + Adreno 640). Patch
+  `0154-hotdog-oneplus-7t-pro-board.patch` + `shim-hotdog/`, see `docs/HOTDOG-IOS26.md`.
+- **Observed (stock OOS 11 boot.img, SM8150P v2 DTB)**: same boot header layout as the G8S
+  (base 0, kernel 0x8000, ramdisk 0x1000000, tags 0x100, DTB 0x1f00000, page 4096); splash
+  0x9c000000+0x2400000; GIC/UFS/PSHOLD/RPMh/cmd-db/GPI/SE17 at the G8S addresses.
+  OnePlus overlay (`sm8150-oem.dtsi`, LineageOS kernel 19801): pil_gpu 0x99515000, modem 0x8dc00000+160 MB,
+  ramoops 0xa9800000, param 0xac200000; touch S6SY761@0x48 on SE17, reset 54, ATTN 122, L17 3.008 V,
+  gpio119 1.8 V enable; panel 1440x3120 DSC cmd mode, lm-split 720/720; vol down PM8150 GPIO7.
+- **Guessed, to check on the phone**: splash buffer base (0x9c000000), one vs two pipes, low-bank end,
+  gpio119 in the SOUTH tile, ldoa17 vote working, GPIO7 enabled by firmware.
+- **Next**: test 1 = `fastboot boot` of the shim alone (diagnostics, writes nothing); then the
+  `xnu` CI kernel for `0154` with the phone's a640 firmware; root partition only after the user confirms.
+
+
 ### `IOS-26-Hot` REBRAND (`v0.8.0-ios26`, kernel `0150`): `HotMetal2`, `HotStore 2.0`, `HotAuth`, `HotAudio`, `libhot_*` & `hot-*` TOOLS (2026-10-29)
 - **Kernel**: `xnu-12377.121.6` patch `0150` (`xnu/patches-26/0150-hot-rebrand-metal2-and-app-inject.patch`), publishing `HotMetal2` / `HotMTL2Device` under `hotmtl=2` (retaining `sweetmtl=2` fallback) and matching `HotStore.app`, `HotAuth.app`, `.hotstore_installed`, and `libhot_*.dylib` in `kern_exec.c`.
 - **Userland & Host Rebrand**: Renamed project-authored apps, daemons, drivers, interposers, and tools from upstream's Redmi Note 10 Pro (`sweet`) codename to **`Hot*` / `hot*`**:

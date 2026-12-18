@@ -1,0 +1,640 @@
+diff --git a/bsd/dev/sweet_a6xx.c b/bsd/dev/sweet_a6xx.c
+index 4b48ce6..6371c53 100644
+--- a/bsd/dev/sweet_a6xx.c
++++ b/bsd/dev/sweet_a6xx.c
+@@ -657,7 +657,11 @@ static int gmu_hfi(struct a6_gpu *g)
+ /* ---- zap shader through TrustZone PAS ---- */
+ 
+ #define PAS_GPU		13
++#if defined(SWEET_BOARD_HOTDOG)
++#define ZAP_REGION	0x99515000ull	/* OnePlus 7T Pro pil_gpu_region (sm8150-oem.dtsi overrides 0x98715000) */
++#else
+ #define ZAP_REGION	0x99915000ull	/* LG G8S pil_gpu_region (live device tree, after LG's dtbo) */
++#endif
+ #define ZAP_SIZE	0x2000u
+ #define SCM_PIL(cmd)	(0x42000000ull | (2u << 8) | (cmd))
+ 
+diff --git a/bsd/dev/sweet_a6xx.h b/bsd/dev/sweet_a6xx.h
+index 325dc4c..0ad349c 100644
+--- a/bsd/dev/sweet_a6xx.h
++++ b/bsd/dev/sweet_a6xx.h
+@@ -26,13 +26,18 @@
+ #ifdef KERNEL
+ #include <sys/types.h>
+ #include <stdarg.h>
++#include <pexpert/arm64/board_config.h>  /* SWEET_BOARD_* */
+ #else
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <stdbool.h>
+ #endif
+ 
++#if defined(SWEET_BOARD_HOTDOG)
++#define A6_POOL_SIZE		0x2000000ull	/* 32 MB: the staging image for a 1440x3120 panel needs 18 MB */
++#else
+ #define A6_POOL_SIZE		0x1000000ull
++#endif
+ #define A6_POOL_ALIGN		0x200000ull
+ #define A6_OFF_ZAP_META		0x0a0000ull
+ #define A6_OFF_GT_L1		0x100000ull
+@@ -48,8 +53,22 @@
+ #define A6_RING_SIZE		0x8000u
+ #define A6_RING_DW		(A6_RING_SIZE / 4)
+ 
++#if defined(KERNEL) && defined(SWEET_BOARD_HOTDOG)
++/*
++ * OnePlus 7T Pro: where ABL scans the panel out is read at boot (the shim
++ * finds it in the MDP and passes it as the boot console); sweet_gpu.c sets
++ * these before power-up. The GPU maps the 2 MB blocks holding it and the
++ * blits target A6_FB_IOVA (its offset inside the first block).
++ */
++extern uint64_t sweet_a6_fb_pa, sweet_a6_fb_off;
++#define A6_FB_PA		sweet_a6_fb_pa	/* 2 MB aligned */
++#define A6_FB_SIZE		0x1400000ull	/* 10 x 2 MB: 1440x3120x4 = 17.1 MB plus the offset */
++#define A6_FB_IOVA		(A6_GVA_FB + sweet_a6_fb_off)
++#else
+ #define A6_FB_PA		0x9d200000ull	/* LG G8S: the panel memory ABL scans out */
+ #define A6_FB_SIZE		0xa00000ull	/* mapped for the GPU: 5 x 2 MB */
++#define A6_FB_IOVA		A6_GVA_FB
++#endif
+ 
+ #define A6_GPU_ID		640
+ #define A6_CHIP_ID		0x06040001ull
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index d04ef17..5495146 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -285,6 +285,25 @@ sweet_gpu_init(void)
+ 	if (!on) {
+ 		return;
+ 	}
++#if defined(SWEET_BOARD_HOTDOG)
++	{
++		/* Where ABL scans the panel out (shim -> boot console): map its 2 MB blocks for the GPU. */
++		PE_Video video;
++		PE_current_console(&video);
++		uint64_t fb = (uint64_t)video.v_baseAddr;
++		if (fb < 0x80000000ULL || (uint64_t)video.v_rowBytes * (uint64_t)video.v_height +
++		    (fb & 0x1fffffULL) > A6_FB_SIZE) {
++			a6_log("panel at 0x%llx (%lux%lu rows %lu) does not fit the GPU window; GPU off\n",
++			    fb, video.v_width, video.v_height, video.v_rowBytes);
++			gpu_enabled_arg = false;
++			return;
++		}
++		sweet_a6_fb_pa = fb & ~0x1fffffULL;
++		sweet_a6_fb_off = fb & 0x1fffffULL;
++		a6_log("panel 0x%llx %lux%lu rows %lu: GPU window 0x%llx +0x%llx\n", fb,
++		    video.v_width, video.v_height, video.v_rowBytes, sweet_a6_fb_pa, sweet_a6_fb_off);
++	}
++#endif
+ 	vm_offset_t va = 0;
+ 	if (kmem_alloc_contig(kernel_map, &va, A6_POOL_SIZE, PAGE_MASK, 0, (ppnum_t)(atop_64(A6_POOL_ALIGN) - 1),
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+@@ -478,12 +497,49 @@ gpu_recover_locked(const char *why)
+ 
+ /* ---- the panel ---- */
+ 
++#if defined(SWEET_BOARD_HOTDOG)
++uint64_t sweet_a6_fb_pa = 0x9c000000ULL, sweet_a6_fb_off;
++#endif
++
+ #define MDP             0x0ae00000ULL
+ #define SSPP_VIG(n)     (MDP + 0x5000 + 0x2000ULL * (n))
+ #define SSPP_YSTRIDE0   0x24
+ #define CTL0_FLUSH      (MDP + 0x2000 + 0x18)
+ 
+ /* ABL scans out through VIG0 + VIG1 (540 columns each); autorefresh picks a flushed change up. */
++#if defined(SWEET_BOARD_HOTDOG)
++#define SSPP_SRC0_ADDR  0x14
++/* SSPP n (VIG0-3, DMA0-3) and its CTL_FLUSH bit (DPU 5.0, Linux sde_hw_ctl.c) */
++static const struct { uint32_t off, flush; } panel_pipes[] = {
++	{ 0x05000, 1u << 0 }, { 0x07000, 1u << 1 }, { 0x09000, 1u << 2 }, { 0x0b000, 1u << 18 },
++	{ 0x25000, 1u << 11 }, { 0x27000, 1u << 12 }, { 0x29000, 1u << 24 }, { 0x2b000, 1u << 25 },
++};
++void
++sweet_gpu_panel_stride(uint32_t stride)
++{
++	/*
++	 * OnePlus 7T Pro: ABL fetches the 1440-wide panel with two pipes (lm-split
++	 * 720/720), both from the splash buffer. 5760-byte rows already suit the
++	 * 2D engine, so normally nothing changes here.
++	 */
++	uint32_t flush = 0;
++	uint64_t lo = sweet_a6_fb_pa + sweet_a6_fb_off, hi = sweet_a6_fb_pa + A6_FB_SIZE;
++	for (unsigned i = 0; i < sizeof(panel_pipes) / sizeof(panel_pipes[0]); i++) {
++		uint64_t p = MDP + panel_pipes[i].off;
++		uint32_t addr = a6_rd(p + SSPP_SRC0_ADDR);
++		if (addr < lo || addr >= hi || (a6_rd(p + SSPP_YSTRIDE0) & 0xffff) == stride) {
++			continue;
++		}
++		a6_wr(p + SSPP_YSTRIDE0, stride);
++		flush |= panel_pipes[i].flush;
++	}
++	if (flush) {
++		a6_wr(CTL0_FLUSH, flush);
++		a6_wr(CTL0_FLUSH + 0x200, flush);       /* CTL1, in case ABL drives the panel from it */
++	}
++	a6_log("panel stride %u (flush %#x)\n", stride, flush);
++}
++#else
+ void
+ sweet_gpu_panel_stride(uint32_t stride)
+ {
+@@ -492,6 +548,7 @@ sweet_gpu_panel_stride(uint32_t stride)
+ 	a6_wr(CTL0_FLUSH, 0x1);
+ 	a6_log("panel stride %u\n", stride);
+ }
++#endif
+ 
+ /* ---- surfaces ---- */
+ 
+@@ -576,8 +633,8 @@ present_wait_locked(uint32_t k, const char *why)
+ 	}
+ 	return 0;
+ }
+-#define PANEL_W		1080
+-#define PANEL_H		2248	/* LG G8S */
++#define PANEL_W		SWEET_PANEL_W	/* pexpert/arm64/SWEET.h */
++#define PANEL_H		SWEET_PANEL_H
+ #define DISPLAY_DIM_OFF		0x410000ULL	/* 256 x 16x16 (64B pitch) black alpha tiles for backlight dimming */
+ #define DISPLAY_DIM_TILE	16u
+ #define DISPLAY_DIM_PITCH	(DISPLAY_DIM_TILE * 4)
+@@ -657,7 +714,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 
+ 	struct a6_blit frame = {
+ 		.src_iova = SLOT_IOVA(s) + offset, .src_w = w, .src_h = h, .src_pitch = pitch,
+-		.sw = w, .sh = h, .dst_iova = A6_GVA_FB, .dst_pitch = fb_pitch, .filter = true,
++		.sw = w, .sh = h, .dst_iova = A6_FB_IOVA, .dst_pitch = fb_pitch, .filter = true,
+ 	};
+ 	/* Fit: full height unless the frame is relatively wider than the panel. */
+ 	if ((uint64_t)w * PANEL_H <= (uint64_t)PANEL_W * h) {
+@@ -731,7 +788,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 			.src_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF,
+ 			.src_w = PANEL_W, .src_h = PANEL_H, .src_pitch = fb_pitch,
+ 			.sx = frame.dx, .sy = frame.dy, .sw = frame.dw, .sh = frame.dh,
+-			.dst_iova = A6_GVA_FB, .dst_pitch = fb_pitch,
++			.dst_iova = A6_FB_IOVA, .dst_pitch = fb_pitch,
+ 			.dx = frame.dx, .dy = frame.dy, .dw = frame.dw, .dh = frame.dh,
+ 		};
+ 		n += a6_blit_ib(&gpu, &copy_all, ib + n);
+@@ -778,7 +835,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 				.src_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF,
+ 				.src_w = PANEL_W, .src_h = PANEL_H, .src_pitch = fb_pitch,
+ 				.sx = frame.dx, .sy = y, .sw = frame.dw, .sh = ext,
+-				.dst_iova = A6_GVA_FB, .dst_pitch = fb_pitch,
++				.dst_iova = A6_FB_IOVA, .dst_pitch = fb_pitch,
+ 				.dx = frame.dx, .dy = y, .dw = frame.dw, .dh = ext,
+ 			};
+ 			n += a6_blit_ib(&gpu, &copy, ib + n);
+@@ -1014,13 +1071,26 @@ static const struct { uint64_t pa, size; } gpool_ranges[] = {
+ 	 * fixed carve-out below 4 GB is ramoops (0xb0000000 + 3 MB), XNU takes RAM
+ 	 * from 4 GB up and wland's radio pool is at 0xf0000000.
+ 	 */
++#if defined(SWEET_BOARD_HOTDOG)
++	/*
++	 * OnePlus 7T Pro (8 GB): the OnePlus carve-outs below 4 GB reach 0xac300000
++	 * (ramoops 0xa9800000, param 0xac200000) and the end of the low bank is not
++	 * known yet, so only the bank from 0xc0000000 is used below 4 GB.
++	 */
++	{ 0xc0000000ULL, 0x30000000ULL },       /* 768 MB, up to the radio pool */
++#else
+ 	{ 0xb0400000ULL, 0x0c800000ULL },       /* 200 MB, up to the hole */
+ 	{ 0xc0000000ULL, 0x30000000ULL },       /* 768 MB, up to the radio pool */
++#endif
+ 	/*
+ 	 * The top of the high bank, which XNU leaves alone (mkadt.py --g8s-gpu-ram: XNU
+ 	 * takes 0x1_00000000 + 3 GB): iOS 26's backboardd alone fills the 968 MB above.
+ 	 */
+ 	{ 0x1c0000000ULL, 0x3cc00000ULL },      /* 972 MB, up to /pram at 0x1fd000000 */
++#if defined(SWEET_BOARD_HOTDOG)
++	/* 8 GB: RAM goes on to 0x280000000; keep the top 256 MB clear of whatever ABL puts there. */
++	{ 0x200000000ULL, 0x70000000ULL },      /* 1792 MB */
++#endif
+ };
+ static struct { uint64_t pa, size; } gpool_free[GPOOL_FREE_MAX];       /* sorted by address, merged */
+ static uint32_t gpool_nfree;
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index c9a037b..633594c 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -15,6 +15,7 @@
+ #include <pexpert/device_tree.h>
+ #include <pexpert/pexpert.h>
+ #include "sweet_spmi.h"
++#include <pexpert/arm64/board_config.h>  /* SWEET_BOARD_HOTDOG */
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
+@@ -27,6 +28,12 @@ void sweet_keys_init(void);
+ #define KEYS_GPIO_BASE   0xc500u
+ #define KEYS_GPIO_RT     (KEYS_GPIO_BASE + 0x10u)
+ #define KEYS_NO_APID     0xffffu
++#if defined(SWEET_BOARD_HOTDOG)
++/* OnePlus 7T Pro: volume down is PM8150 GPIO7 (gpio-keys, active low), not RESIN. */
++#define KEYS_GPIO7_BASE  0xc600u
++#define KEYS_GPIO7_RT    (KEYS_GPIO7_BASE + 0x10u)
++static uint16_t keys_gpio7_apid = KEYS_NO_APID;
++#endif
+ 
+ static vm_offset_t keys_core, keys_obs, keys_cnfg;
+ static uint16_t keys_pon_apid = KEYS_NO_APID, keys_gpio_apid = KEYS_NO_APID;
+@@ -110,6 +117,12 @@ keys_thread(void *arg, wait_result_t result)
+ 		bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
+ 		bool gok = keys_read(keys_gpio_apid, KEYS_GPIO_RT, &gpio);
+ 		int now[3] = {!!(pon & 1u), !(gpio & 1u), !!(pon & 2u)};
++#if defined(SWEET_BOARD_HOTDOG)
++		uint8_t gpio7 = 0xff;
++		if (keys_gpio7_apid != KEYS_NO_APID && keys_read(keys_gpio7_apid, KEYS_GPIO7_RT, &gpio7)) {
++			now[2] = now[2] || !(gpio7 & 1u);
++		}
++#endif
+ 		if (!pok || !gok) {
+ 			if ((errors++ % 250u) == 0) {
+ 				printf("SWEET KEYS: read error pon-ok=%d gpio-ok=%d arb-status=%#x\n",
+@@ -165,6 +178,21 @@ sweet_keys_init(void)
+ 	}
+ 	keys_pon_apid = keys_find_apid(0x008, count);
+ 	keys_gpio_apid = keys_find_apid(KEYS_GPIO_BASE >> 8, count);
++#if defined(SWEET_BOARD_HOTDOG)
++	{
++		uint8_t g7 = 0, m7 = 0, e7 = 0;
++		keys_gpio7_apid = keys_find_apid(KEYS_GPIO7_BASE >> 8, count);
++		bool g7ok = keys_read(keys_gpio7_apid, KEYS_GPIO7_RT, &g7);
++		bool m7ok = keys_read(keys_gpio7_apid, KEYS_GPIO7_BASE + 0x40u, &m7);
++		bool e7ok = keys_read(keys_gpio7_apid, KEYS_GPIO7_BASE + 0x46u, &e7);
++		printf("SWEET KEYS: gpio7-apid=%u rt=%#x/%d mode=%#x/%d en=%#x/%d\n",
++		    keys_gpio7_apid, g7, g7ok, m7, m7ok, e7, e7ok);
++		if (!g7ok || !e7ok || !(e7 & 0x80u)) {
++			printf("SWEET KEYS: GPIO7 not confirmed enabled; volume-down from RESIN only\n");
++			keys_gpio7_apid = KEYS_NO_APID;
++		}
++	}
++#endif
+ 	uint8_t pon = 0, gpio = 0, mode = 0, en = 0, subtype = 0;
+ 	bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
+ 	bool gok = keys_read(keys_gpio_apid, KEYS_GPIO_RT, &gpio);
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 844cd33..8216305 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -57,8 +57,19 @@ void sweet_touch_init(void);
+ #define TOUCH_I2C_FUNC   1u
+ #define TOUCH_PIN_RESET  54u
+ #define TOUCH_PIN_IRQ    122u
++#if defined(SWEET_BOARD_HOTDOG)
++/*
++ * OnePlus 7T Pro (19801, sm8150-oem.dtsi): same bus, reset and ATTN pins.
++ * Samsung S6SY761 at 0x48; power is PM8150 L17 at 3.008 V (vdd_2v8) plus
++ * the 1.8 V enable on gpio119 (pinctrl tp_1v8_active: gpio, pull-up).
++ */
++#define TOUCH_PIN_EN18   119u
++#define TOUCH_S6_LDO     "ldoa17"
++#define TOUCH_S6_MV      3008u
++#else
+ #define TOUCH_PIN_VDD    152u
+ #define TOUCH_PIN_VCL    59u
++#endif
+ #else
+ #define TOUCH_SE_PA      0x00a84000u
+ #define TOUCH_TLMM_PA    0x03900000u /* DT TLMM + NORTH (0x500000) */
+@@ -76,6 +87,7 @@ void sweet_touch_init(void);
+ #define TOUCH_GOODIX     1
+ #define TOUCH_FTS        2
+ #define TOUCH_SYNAPTICS  3
++#define TOUCH_S6SY761    4
+ #define TOUCH_RX_MAX     255u
+ /* GT9896 is Yellowstone in Xiaomi sweet-r-oss, not the Berlin protocol. */
+ #define GOODIX_PID_REG   0x4022u
+@@ -1148,7 +1160,7 @@ touch_focaltech(void)
+ }
+ 
+ 
+-#if defined(SWEET_BOARD_BETALM)
++#if defined(SWEET_BOARD_BETALM) && !defined(SWEET_BOARD_HOTDOG)
+ /*
+  * Synaptics RMI4 over I2C (S3706 on the LG G8S). The register space is
+  * paged: register 0xff selects the page, then one-byte addresses. Functions
+@@ -1417,7 +1429,162 @@ touch_synaptics(void)
+ 
+ #endif /* SWEET_BOARD_BETALM: RMI4 */
+ 
+-#if defined(SWEET_BOARD_BETALM)
++#if defined(SWEET_BOARD_HOTDOG)
++/*
++ * Samsung S6SY761 (OnePlus 7T Pro), after OnePlus's sec_drivers_s6sy761.c:
++ * one-byte commands/registers, events of 8 bytes on a stack:
++ *   byte0: eid[1:0] (0 coordinate, 1 status), tid[5:2] (1-based), tchsta[7:6]
++ *          (1 press, 2 move, 3 release); byte1/2: x[11:4], y[11:4];
++ *   byte3: y[3:0] low nibble, x[3:0] high nibble; byte7: events left [5:0].
++ * READ_ONE_EVENT (0x60) pops the first event, READ_ALL_EVENT (0x61) the
++ * rest. Polled every 10 ms (and on ATTN, active low). Writes: SENSE_ON
++ * (0x10) and CLEAR_EVENT_STACK (0x62) only. Coordinates are panel pixels.
++ */
++#define S6_ADDR             0x48u
++#define S6_SENSE_ON         0x10u
++#define S6_READ_FW_INTEG    0x21u
++#define S6_READ_DEVICE_ID   0x22u
++#define S6_READ_BOOT_STATUS 0x55u
++#define S6_READ_ONE_EVENT   0x60u
++#define S6_READ_ALL_EVENT   0x61u
++#define S6_CLEAR_STACK      0x62u
++#define S6_EVENT            8u
++#define S6_EVENTS_MAX       32u
++
++static struct {
++	uint32_t down;
++	int x[TOUCH_MAX], y[TOUCH_MAX];
++	int flip;       /* sweettouchflip: bit0 mirror x, bit1 mirror y */
++	unsigned status_logged;
++} s6;
++
++static int
++s6_cmd(uint8_t cmd)
++{
++	return touch_msg(S6_ADDR, &cmd, 1, NULL, 0, false);
++}
++
++static void
++s6_event(const uint8_t *e)
++{
++	unsigned eid = e[0] & 3u, tid = (e[0] >> 2) & 0xfu, sta = (e[0] >> 6) & 3u;
++	if (eid == 1u) {
++		if (s6.status_logged++ < 16) {
++			printf("SWEET TOUCH: s6sy761 status %02x %02x %02x %02x %02x %02x %02x %02x\n",
++			    e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
++		}
++		return;
++	}
++	if (eid != 0u || tid == 0u || tid > TOUCH_MAX) {
++		return;
++	}
++	unsigned id = tid - 1u;
++	if (sta == 1u || sta == 2u) {
++		int x = (int)(((unsigned)e[1] << 4) | (e[3] >> 4));
++		int y = (int)(((unsigned)e[2] << 4) | (e[3] & 0xfu));
++		if (s6.flip & 1) {
++			x = SWEET_PANEL_W - 1 - x;
++		}
++		if (s6.flip & 2) {
++			y = SWEET_PANEL_H - 1 - y;
++		}
++		if (x < 0 || y < 0 || x >= SWEET_PANEL_W || y >= SWEET_PANEL_H) {
++			return;
++		}
++		s6.x[id] = x;
++		s6.y[id] = y;
++		s6.down |= 1u << id;
++	} else if (sta == 3u) {
++		s6.down &= ~(1u << id);
++	}
++}
++
++static int
++touch_s6sy761(void)
++{
++	uint8_t first[S6_EVENT], rest[S6_EVENT * (S6_EVENTS_MAX - 1)];
++	int err = touch_read(S6_ADDR, S6_READ_ONE_EVENT, false, first, S6_EVENT);
++	if (err) {
++		return err;
++	}
++	if (first[0] == 0xffu) {
++		return EIO;     /* bus floating / IC in reset */
++	}
++	s6_event(first);
++	unsigned left = first[7] & 0x3fu;
++	if (left > S6_EVENTS_MAX - 1u) {
++		(void)s6_cmd(S6_CLEAR_STACK);
++		s6.down = 0;
++		left = 0;
++	}
++	if (left) {
++		err = touch_read(S6_ADDR, S6_READ_ALL_EVENT, false, rest, left * S6_EVENT);
++		if (err) {
++			return err;
++		}
++		for (unsigned i = 0; i < left; i++) {
++			s6_event(rest + i * S6_EVENT);
++		}
++	}
++	touch_report(s6.down, s6.x, s6.y);
++	return 0;
++}
++
++/* OnePlus 7T Pro: power, reset and probe the Samsung S6SY761. */
++static bool
++touch_hotdog_bringup(void)
++{
++	printf("SWEET TOUCH: TLMM reset=%#x irq=%#x en18=%#x\n",
++	    touch_rd(st.gpio, TOUCH_GPIO_IO(TOUCH_PIN_RESET)),
++	    touch_rd(st.gpio, TOUCH_GPIO_IO(TOUCH_PIN_IRQ)),
++	    touch_rd(st.gpio, TOUCH_GPIO_IO(TOUCH_PIN_EN18)));
++	(void)PE_parse_boot_argn("sweettouchflip", &s6.flip, sizeof(s6.flip));
++	/* Hold reset while the rails come up; ATTN is an input (board pull-up). */
++	touch_gpio(TOUCH_PIN_IRQ, 0, 0, 3, false, false);   /* 8 mA, bias-disable */
++	touch_gpio(TOUCH_PIN_RESET, 0, 0, 3, true, false);  /* 8 mA, bias-disable */
++	touch_gpio(TOUCH_PIN_EN18, 0, 3, 3, false, false);  /* tp_1v8_active: input, pull-up */
++	int perr = sweet_rpmh_vreg_enable(TOUCH_S6_LDO, TOUCH_S6_MV);
++	printf("SWEET TOUCH: %s %u mV vote err=%d\n", TOUCH_S6_LDO, TOUCH_S6_MV, perr);
++	touch_wait(10);
++	if (st.bitbang) {
++		touch_gpio(TOUCH_PIN_SDA, 0, 3, 0, false, false);
++		touch_gpio(TOUCH_PIN_SCL, 0, 3, 0, false, false);
++		printf("SWEET TOUCH: bus idle sda=%d scl=%d\n", bb_in(TOUCH_PIN_SDA), bb_in(TOUCH_PIN_SCL));
++	} else {
++		touch_gpio(TOUCH_PIN_SDA, TOUCH_I2C_FUNC, 0, 0, false, false);
++		touch_gpio(TOUCH_PIN_SCL, TOUCH_I2C_FUNC, 0, 0, false, false);
++	}
++	/* sec_reset: reset low 5 ms, high, then RESET_TO_NORMAL_TIME and boot-complete. */
++	touch_wait(5);
++	touch_gpio(TOUCH_PIN_RESET, 0, 0, 3, true, true);
++	touch_wait(200);
++	st.probing = true;
++	uint8_t id[3] = {0}, boot = 0, ev[S6_EVENT] = {0};
++	int ie = touch_read(S6_ADDR, S6_READ_DEVICE_ID, false, id, sizeof(id));
++	int be = touch_read(S6_ADDR, S6_READ_BOOT_STATUS, false, &boot, 1);
++	int ee = touch_read(S6_ADDR, S6_READ_ONE_EVENT, false, ev, sizeof(ev));
++	st.probing = false;
++	printf("SWEET TOUCH: s6sy761@0x48 id err=%d %02x %02x %02x, boot err=%d %#x (app=0x20), "
++	    "event err=%d %02x %02x %02x %02x\n", ie, id[0], id[1], id[2], be, boot,
++	    ee, ev[0], ev[1], ev[2], ev[3]);
++	if (ie || st.dead) {
++		return false;
++	}
++	int se = s6_cmd(S6_SENSE_ON);
++	touch_wait(20);
++	int ce = s6_cmd(S6_CLEAR_STACK);
++	printf("SWEET TOUCH: sense on err=%d, clear stack err=%d\n", se, ce);
++	if (se) {
++		return false;
++	}
++	st.kind = TOUCH_S6SY761;
++	printf("SWEET TOUCH: selected Samsung S6SY761, %ux%u, poll=10ms irq-hint=%d flip=%d\n",
++	    SWEET_PANEL_W, SWEET_PANEL_H, st.irq_hint, s6.flip);
++	return true;
++}
++#endif /* SWEET_BOARD_HOTDOG */
++
++#if defined(SWEET_BOARD_BETALM) && !defined(SWEET_BOARD_HOTDOG)
+ /* LG G8S: power, reset and probe the Synaptics S3706 (LGE sm8150-beta DT). */
+ static bool
+ touch_betalm_bringup(void)
+@@ -1478,7 +1645,14 @@ touch_se_init(void)
+ 	    touch_rd(st.se, 0x908));
+ #if defined(SWEET_BOARD_BETALM)
+ 	/* GENI_IF_DISABLE_RO: FIFO interface off, GSI (GPI DMA) only. */
++#if defined(SWEET_BOARD_HOTDOG)
++	/* OnePlus 7T Pro: bit-bang the same pins as on the G8S whatever the SE runs (sweettouchfifo=1: try the FIFO). */
++	uint32_t use_fifo = 0;
++	(void)PE_parse_boot_argn("sweettouchfifo", &use_fifo, sizeof(use_fifo));
++	if (!use_fifo || (((fw >> 8) & 0xffu) == 3u && (touch_rd(st.se, 0x64) & 1u))) {
++#else
+ 	if (((fw >> 8) & 0xffu) == 3u && (touch_rd(st.se, 0x64) & 1u)) {
++#endif
+ 		uint32_t use_gsi = 0;
+ 		(void)PE_parse_boot_argn("sweettouchgsi", &use_gsi, sizeof(use_gsi));
+ 		if (!use_gsi) {
+@@ -1588,7 +1762,11 @@ touch_thread(void *arg, wait_result_t result)
+ 	if (!touch_clocks() || !touch_se_init()) {
+ 		goto out;
+ 	}
+-#if defined(SWEET_BOARD_BETALM)
++#if defined(SWEET_BOARD_HOTDOG)
++	if (!touch_hotdog_bringup()) {
++		goto out;
++	}
++#elif defined(SWEET_BOARD_BETALM)
+ 	if (!touch_betalm_bringup()) {
+ 		goto out;
+ 	}
+@@ -1640,7 +1818,9 @@ touch_thread(void *arg, wait_result_t result)
+ 		/* Optional IRQ hint still reads every 100ms, and always while down. */
+ 		if (!st.irq_hint || st.active || !(touch_rd(st.gpio, TOUCH_GPIO_IO(TOUCH_PIN_IRQ)) & 1u) ||
+ 		    (++ticks % 10u) == 0) {
+-#if defined(SWEET_BOARD_BETALM)
++#if defined(SWEET_BOARD_HOTDOG)
++			int err = touch_s6sy761();
++#elif defined(SWEET_BOARD_BETALM)
+ 			int err = touch_synaptics();
+ #else
+ 			int err = st.kind == TOUCH_GOODIX ? touch_goodix() : touch_focaltech();
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 5177296..1b8d30e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -53,7 +53,11 @@ void sweet_gpu_panel_stride(uint32_t stride);
+ extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
+ extern volatile uint32_t sweet_backlight_alpha;
+ }
++#if defined(SWEET_BOARD_HOTDOG)
++#define SWEET_FB_GPU_ROWBYTES           ((SWEET_PANEL_W * 4 + 63) & ~63)        /* 5760: already the panel's rows */
++#else
+ #define SWEET_FB_GPU_ROWBYTES           4352    /* the 2D engine writes 64-byte multiples */
++#endif
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -218,7 +222,12 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
++#if defined(SWEET_BOARD_HOTDOG)
++	/* The 1440x3120 panel is larger than the canvas: the GPU scales up to fit, the CPU copy centres it. */
++	if (!native) {
++#else
+ 	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
++#endif
+ 		fLogicalW = SWEET_FB_LOGICAL_W;
+ 		fLogicalH = SWEET_FB_LOGICAL_H;
+ 	}
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 58d8491..6bf873d 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -458,7 +458,7 @@ SweetHIDTouch::start(IOService *provider)
+ 	}
+ 	int native = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+-	fLogicalW = native ? 1080 : 1125;
++	fLogicalW = native ? SWEET_PANEL_W : 1125;
+ 	fLogicalH = native ? SWEET_PANEL_H : SWEET_CANVAS_H;
+ 	fOffX = (fLogicalW - SWEET_PANEL_W) / 2;
+ 	fOffY = (fLogicalH - SWEET_PANEL_H) / 2;
+@@ -469,8 +469,13 @@ SweetHIDTouch::start(IOService *provider)
+ 	}
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
++#if defined(SWEET_BOARD_HOTDOG)
++	setProperty("SurfaceWidth", (unsigned long long)(71 << 16), 32);	/* mm, 16.16: 6.67" 19.5:9 */
++	setProperty("SurfaceHeight", (unsigned long long)(154 << 16), 32);
++#else
+ 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
+ 	setProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);
++#endif
+ 	gSweetTouch = this;
+ 	registerService();
+ 	IOLog("SWEET HID: touch registered\n");
+@@ -522,8 +527,10 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 		int64_t fy = ((int64_t)(y - fitY) * 65536 + fitH / 2) / fitH;
+ 		ny = (IOFixed)(fy < 0 ? 0 : (fy > 0xffff ? 0xffff : fy));
+ 	} else {
+-		nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
+-		ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
++		int64_t lx = (((int64_t)(x + fOffX)) << 16) / fLogicalW;
++		int64_t ly = (((int64_t)(y + fOffY)) << 16) / fLogicalH;
++		nx = (IOFixed)(lx < 0 ? 0 : (lx > 0xffff ? 0xffff : lx));
++		ny = (IOFixed)(ly < 0 ? 0 : (ly > 0xffff ? 0xffff : ly));
+ 	}
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+ 	if (was == down && !moved) {
+diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
+index 1d7caec..3df4ac4 100644
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -52,27 +52,31 @@
+ #define SWEET_IPI_SGI             1       // SGI used for cross-CPU signals
+ 
+ /*
+- * LG G8S ThinQ ("betalm", LM-G810, SM8150): ABL scans the 1080x2248 panel
+- * out of 0x9d200000 inside the 0x9c000000 splash region (SSPP VIG0
+- * SRC0_ADDR, seen by the shim), 4320-byte rows. SWEET_EARLY_FB_BLOCK_PA is
+- * the 32MB L2 block [0x9c000000, 0x9e000000) mapped Device-GRE holding it.
+- * Touch: Synaptics S3706 (bsd/dev/sweet_touch.c, GPIO I2C on 55/56); keys:
+- * PM8150 PON + GPIO6 (as flame). The RMX1931 battery/audio/torch/haptic
+- * drivers are not started.
++ * OnePlus 7T Pro ("hotdog", HD1913, SM8150-AC): same SoC as the LG G8S, so
++ * SWEET_BOARD_BETALM stays defined for the shared SM8150 code (SE17 touch
++ * bus, GPI, UFS, GPU, Wi-Fi); SWEET_BOARD_HOTDOG selects the board parts.
++ * Panel: Samsung DSC command-mode AMOLED, 1440x3120, 5760-byte rows; ABL
++ * scans it out of the 0x9c000000 + 0x2400000 cont_splash_region (two
++ * 720-column pipes, lm-split). The real base comes from the MDP through
++ * the shim (adtfix); SWEET_EARLY_FB_PA is only for the earliest debug text.
++ * Touch: Samsung S6SY761 at 0x48 on SE17 (GPIO 55/56), reset 54, ATTN 122,
++ * 2.8 V from PM8150 L17. Keys: PON (power), PM8150 GPIO6 (vol up),
++ * PM8150 GPIO7 (vol down). 8 GB RAM.
+  */
+ #define SWEET_BOARD_BETALM        1
+-#define SWEET_PANEL_W             1080
+-#define SWEET_PANEL_H             2248
++#define SWEET_BOARD_HOTDOG        1
++#define SWEET_PANEL_W             1440
++#define SWEET_PANEL_H             3120
+ #define SWEET_PANEL_STRIDE        (SWEET_PANEL_W * 4)
+ #define SWEET_SPLASH_BLOCK_PA     0x9c000000
+-#define SWEET_SPLASH_PA           0x9d200000
+-#define SWEET_EARLY_FB_PA         0x9d200000
++#define SWEET_SPLASH_PA           0x9c000000
++#define SWEET_EARLY_FB_PA         0x9c000000
+ #define SWEET_EARLY_FB_BLOCK_PA   0x9c000000
+-#define SWEET_EARLY_FB_WIDTH      1080
+-#define SWEET_EARLY_FB_HEIGHT     2248
+-#define SWEET_EARLY_FB_STRIDE     4320
+-/* Logical display: the iPhone 11 Pro's 1125 wide, as tall as the panel's 20.8:9 (mkadt --canvas-height). */
+-#define SWEET_CANVAS_H            2342
++#define SWEET_EARLY_FB_WIDTH      1440
++#define SWEET_EARLY_FB_HEIGHT     3120
++#define SWEET_EARLY_FB_STRIDE     5760
++/* Logical display: the iPhone 11 Pro's 1125 wide, 19.5:9 like the panel (3120 * 1125 / 1440 = 2437.5). */
++#define SWEET_CANVAS_H            2438
+ 
+ #define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt
+ 

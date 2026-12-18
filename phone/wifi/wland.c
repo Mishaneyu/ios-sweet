@@ -384,7 +384,12 @@ static int qmp_send(const char *msg)
 /* ---- modem boot: TrustZone PAS (Linux qcom_q6v5_pas + qcom_mdt_loader) ---- */
 
 #define PAS_MODEM	4
-#define MPSS_PA		0x8e000000ull	/* LG G8S modem_region (live device tree, after LG's dtbo) */
+/*
+ * LG G8S modem_region (live device tree, after LG's dtbo). Other phones set
+ * WLAND_MPSS_PA (hex): OnePlus 7T Pro 0x8dc00000 (sm8150-oem.dtsi, same size).
+ */
+static uint64_t mpss_pa = 0x8e000000ull;
+#define MPSS_PA		mpss_pa
 #define MPSS_SIZE	0x0a000000ull	/* 0x8e000000..0x98000000 (160 MiB) */
 #define FW_DIR		"/var/local/fw/modem"
 #define SCM_PIL(cmd)	(0x42000000ull | (2u << 8) | (cmd))
@@ -492,8 +497,10 @@ static int boot_modem(void)
 		return -1;
 
 	/* 3. memory setup for the relocatable image, then the segments at their addresses */
+	if (getenv("WLAND_MPSS_PA"))
+		mpss_pa = strtoull(getenv("WLAND_MPSS_PA"), NULL, 16);
 	rc = scm(2, 3, PAS_MODEM, MPSS_PA, MPSS_SIZE, &r1);
-	printf("boot: mem setup %llx+%llx -> %lld/%llx\n", MPSS_PA, MPSS_SIZE, (long long)rc, (unsigned long long)r1);
+	printf("boot: mem setup %llx+%llx -> %lld/%llx\n", (unsigned long long)MPSS_PA, MPSS_SIZE, (long long)rc, (unsigned long long)r1);
 	if (rc || r1)
 		return -1;
 	uint64_t total = 0;
