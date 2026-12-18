@@ -46,11 +46,84 @@ def _load_tweaks_module():
     return mod
 
 
-class HFSReadOnly:
-    """Minimal read-only HFS+/HFSX catalog + data fork reader (never writes or mounts)."""
+class SparseImageReader:
+    """Read-only random access to an Android sparse image (simg) as the raw disk it describes."""
+
+    MAGIC = 0xED26FF3A
 
     def __init__(self, path):
         self.f = open(path, 'rb')
+        hdr = self.f.read(28)
+        magic, _maj, _min, fhs, chs, self.blk, total_blks, nchunks, _crc = struct.unpack('<IHHHHIIII', hdr)
+        if magic != self.MAGIC:
+            raise ValueError(f'{path}: not an Android sparse image')
+        self.size = self.blk * total_blks
+        self.chunks = []        # (raw start, raw end, kind, file offset or fill bytes)
+        self.f.seek(fhs)
+        pos = 0
+        for _ in range(nchunks):
+            ctype, _r, cblks, csize = struct.unpack('<HHII', self.f.read(chs))
+            body = self.f.tell()
+            raw = cblks * self.blk
+            if ctype == 0xCAC1:         # raw
+                self.chunks.append((pos, pos + raw, 'raw', body))
+            elif ctype == 0xCAC2:       # fill
+                self.chunks.append((pos, pos + raw, 'fill', self.f.read(4)))
+            elif ctype == 0xCAC3:       # don't care
+                self.chunks.append((pos, pos + raw, 'zero', None))
+            self.f.seek(body + csize - chs)
+            pos += raw
+        self.starts = [c[0] for c in self.chunks]
+        self.off = 0
+
+    def seek(self, off, whence=0):
+        self.off = off if whence == 0 else (self.off + off if whence == 1 else self.size + off)
+        return self.off
+
+    def tell(self):
+        return self.off
+
+    def read(self, n=-1):
+        import bisect
+        if n < 0:
+            n = self.size - self.off
+        out = bytearray()
+        while n > 0 and self.off < self.size:
+            i = bisect.bisect_right(self.starts, self.off) - 1
+            if i < 0:
+                break
+            start, end, kind, data = self.chunks[i]
+            take = min(n, end - self.off)
+            if kind == 'raw':
+                self.f.seek(data + self.off - start)
+                out += self.f.read(take)
+            elif kind == 'fill':
+                rel = (self.off - start) % 4
+                out += (data * ((take + rel) // 4 + 2))[rel:rel + take]
+            else:
+                out += bytes(take)
+            self.off += take
+            n -= take
+        return bytes(out)
+
+    def close(self):
+        self.f.close()
+
+
+def _open_image(path):
+    with open(path, 'rb') as f:
+        magic = f.read(4)
+    if magic == struct.pack('<I', SparseImageReader.MAGIC):
+        return SparseImageReader(path)
+    return open(path, 'rb')
+
+
+class HFSReadOnly:
+    """Minimal read-only HFS+/HFSX catalog + data fork reader (never writes or mounts).
+    Reads raw images and Android sparse images (simg)."""
+
+    def __init__(self, path):
+        self.f = _open_image(path)
         self.f.seek(1024)
         vh = self.f.read(512)
         sig, _ = struct.unpack_from('>2sH', vh, 0)
