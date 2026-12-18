@@ -36,6 +36,15 @@ test loop, bootloader rules) and `docs/ios-sweet/NOTES.md` (history of every ker
   selected S6SY761 1440x3120 poll 10 ms. Coordinates not exercised yet (needs the UI).
   Keys: pon-apid 249, gpio6-apid 262 enabled (en 0x80); the gpio7 line was not in the photos.
   USB DWC3 up. Root mount fails as expected (rawdump is not HFS). Next: shrink WINONEPLUS, create iosroot.
+- **iOS UI reached (2026-12-18)**: partitions now userdata 26 GiB, win 60 GiB, iosroot (25) 40 GiB = user's
+  G8S-era `ios26-root.simg` (fastboot flash, sparse), iospayload (26) 128 MiB. OnePlus ABL crashdumps on a
+  70 MB boot image, so shim-hotdog reads the payload from `iospayload` (read-only UFS) into 0xc0000000.
+  payload v4 (overlay, no wland): SpringBoard + backboardd up, GPU in use (HotMetal2, backboardd peak 71..595 MB
+  pool, 16-37% busy), but only Settings/Phone, Settings dying. Log: daemons killed at D421 jetsam limits
+  (6/16 MB EXC_RESOURCE: lsd, tccd, gamepolicyd...), datamigrator re-run x10 (apps sit in
+  /private/var/staged_system_apps), no flamecpufreq. The image never had sweet-root-tweaks' jetsam patch.
+  payload v5: jetsamproperties D421/D431 raised to >= 64 MB via overlay --extra, wallpaper, flamecpufreq=3,
+  sweetgpufreq=6.
 - **Next**: test 1 = `fastboot boot` of the shim alone (diagnostics, writes nothing); then the
   `xnu` CI kernel for `0154` with the phone's a640 firmware; root partition only after the user confirms.
 
