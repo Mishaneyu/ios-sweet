@@ -561,6 +561,8 @@ def main():
     ap.add_argument('--enable-adsp', action='store_true',
                     help='register org.iosonpixel.adspd LaunchDaemon (SM8150 LPASS ADSP + MAX98927 audio)')
     ap.add_argument('--wland-wrapper', help='optional wrapper path for org.iosonpixel.wland ProgramArguments[0]')
+    ap.add_argument('--no-wland', action='store_true',
+                    help='do not register org.iosonpixel.wland (phones whose modem carve-out wland does not know yet)')
     ap.add_argument('--selftest-bin', help='optional compiled arm64 self-test Mach-O for guarded test boots')
     ap.add_argument('--selftest-script', help='optional bring-up self-test shell script for guarded test boots')
     ap.add_argument('--extra', action='append', default=[],
@@ -696,6 +698,15 @@ def main():
 
     # Dropbear v2024.86 is built without syslog (-E is invalid; stderr is default).
     db_key = '/System/Library/LaunchDaemons/org.iosonpixel.dropbear.plist'
+    if db_key not in jobs and args.userland_dir and \
+            os.path.isfile(os.path.join(args.userland_dir, 'bin', 'dropbearmulti')):
+        # A plain root image (no earlier on-device SSH install): register dropbear here.
+        jobs[db_key] = {
+            'Label': 'org.iosonpixel.dropbear',
+            'RunAtLoad': True, 'KeepAlive': True, 'UserName': 'root',
+            'EnvironmentVariables': {'PATH': '/var/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'},
+            'StandardErrorPath': '/var/local/dropbear.log',
+        }
     if db_key in jobs:
         jobs[db_key]['ProgramArguments'] = ['/var/local/bin/dropbearmulti', 'dropbear', '-F', '-R', '-p', '22']
         jobs[db_key]['ProcessType'] = 'Interactive'
@@ -711,6 +722,9 @@ def main():
         if args.wland_wrapper:
             jobs[wl_key].pop('Program', None)
             jobs[wl_key]['ProgramArguments'] = [args.wland_wrapper, 'auto']
+
+    if args.no_wland:
+        jobs.pop(wl_key, None)
 
     diag_key = '/System/Library/LaunchDaemons/org.iosonpixel.sweetdiag.plist'
     if diag_key in jobs:
@@ -799,7 +813,8 @@ def main():
         }
 
     after_count = len(jobs)
-    missing_keep = [k for k in KEEP_DAEMON_KEYS if k not in jobs]
+    missing_keep = [k for k in KEEP_DAEMON_KEYS if k not in jobs
+                    and not (args.no_wland and k.endswith('org.iosonpixel.wland.plist'))]
     if missing_keep:
         raise RuntimeError(f'refusing to build overlay: required LaunchDaemons missing: {missing_keep}')
 
