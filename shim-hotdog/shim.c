@@ -487,13 +487,13 @@ static int part_exists(const char *name)
 	return !ufs_find_part_any(name, &lun, &a, &b);
 }
 
-/* Android 1's boot image: boot_a, unless the menu itself was flashed there (then boot_b). */
+/* OxygenOS's boot image: boot_a, unless the menu itself was flashed there (then the copy in recovery_b). */
 static const char *oos_boot_part(void)
 {
 	uint32_t ks = 0;
 	if (!android_kernel_size("boot_a", &ks) && ks > (8u << 20))
 		return "boot_a";
-	return "boot_b";
+	return "recovery_b";
 }
 
 /*
