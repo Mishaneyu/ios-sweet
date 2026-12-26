@@ -6,3 +6,4 @@ int ufs_find_part(const char *name, uint64_t *first, uint64_t *last);
 int ufs_read(uint64_t lba, uint64_t count, uintptr_t dst);
 int ufs_find_part_any(const char *name, unsigned *lun, uint64_t *first, uint64_t *last);
 int ufs_read_lun(unsigned lun, uint64_t lba, uint64_t count, uintptr_t dst);
+void ufs_release(void);

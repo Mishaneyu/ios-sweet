@@ -279,6 +279,7 @@ void test_ufs(void)
  * Still no SCSI WRITE anywhere in this file.
  */
 static int ufs_ready;
+static uint32_t abl_utrlba, abl_utrlbau;
 
 static int ufs_take_over(void)
 {
@@ -287,6 +288,8 @@ static int ufs_take_over(void)
 	uint32_t hcs = ufs_rd(REG_HCS), hce = ufs_rd(REG_HCE);
 	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY) || ufs_rd(REG_UTRLDBR))
 		return -1;
+	abl_utrlba = ufs_rd(REG_UTRLBA);
+	abl_utrlbau = ufs_rd(REG_UTRLBAU);
 	ufs_wr(REG_UTRLRSR, 0);
 	uintptr_t list = (uintptr_t)utrl;
 	ufs_wr(REG_UTRLBA, (uint32_t)list);
@@ -383,4 +386,16 @@ int ufs_read_lun(unsigned lun, uint64_t lba, uint64_t count, uintptr_t dst)
 		dst += (uintptr_t)n * BLOCK;
 	}
 	return 0;
+}
+
+/* Hand the host back with ABL's request list, before another OS takes over. */
+void ufs_release(void)
+{
+	if (!ufs_ready || ufs_rd(REG_UTRLDBR))
+		return;
+	ufs_wr(REG_UTRLRSR, 0);
+	ufs_wr(REG_UTRLBA, abl_utrlba);
+	ufs_wr(REG_UTRLBAU, abl_utrlbau);
+	ufs_wr(REG_UTRLRSR, 1);
+	ufs_ready = 0;
 }

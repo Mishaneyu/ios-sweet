@@ -389,6 +389,11 @@ static void fb_kick(void)
 	sde_kick(&fb);
 }
 
+static void fb_release(void)
+{
+	sde_release(&fb);
+}
+
 /* "shim.noautoref" in the payload's boot-args: leave the MDP alone. */
 static int want_autorefresh(uint64_t dtb)
 {
@@ -622,6 +627,7 @@ void shim_main(uint64_t dtb)
 	stage = "menu";
 	con_scale(4);
 	int choice = boot_menu();
+	android_pre_jump_hook = fb_release;
 	con_scale(3);
 	if (choice == M_OOS || choice == M_A2) {
 		con_clear(0xff000010U);

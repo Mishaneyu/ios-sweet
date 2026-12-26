@@ -14,6 +14,10 @@
 #include "ufs.h"
 #include "android.h"
 
+/* Set by the caller: put shared hardware back as ABL left it. */
+void (*android_pre_jump_hook)(void);
+static void android_pre_jump(void) { ufs_release(); if (android_pre_jump_hook) android_pre_jump_hook(); }
+
 #define STAGE		0xd0000000UL	/* the whole boot image is read here first */
 #define STAGE_MAX	(256UL << 20)
 #define KERNEL_BASE	0xc0000000UL	/* 2 MB aligned */
@@ -131,6 +135,7 @@ const char *android_boot_at(uintptr_t dtb, const char *part, uint32_t blk)
 		return "could not update /chosen initrd";
 
 	con_str("BOOT", "jumping to the kernel");
+	android_pre_jump();
 	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb" ::: "memory");
 	__asm__ volatile("msr daifset, #0xf");
 	register uint64_t x0 __asm__("x0") = dtb;

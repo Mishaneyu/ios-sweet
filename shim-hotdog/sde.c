@@ -122,6 +122,7 @@ void sde_handoff(struct sde_fb *fb, int allow_autorefresh)
 
 	uintptr_t pp = MDSS_BASE + SDE_PP_OFF(fb->pp);
 	uint32_t l0 = rd32(pp + PP_LINE_COUNT);
+	fb->pp_autoref_orig = rd32(pp + PP_AUTOREFRESH_CONFIG);
 	if (allow_autorefresh) {
 		/* Enable, one frame per TE; then start the first transfer. */
 		wr32(pp + PP_AUTOREFRESH_CONFIG, (1U << 31) | 1);
@@ -142,4 +143,21 @@ void sde_kick(const struct sde_fb *fb)
 {
 	if (fb->cmd_mode && fb->ctl >= 0 && !fb->autorefresh)
 		wr32(MDSS_BASE + SDE_CTL_OFF(fb->ctl) + CTL_START, 1);
+}
+
+/*
+ * Android and UEFI expect ABL's display state: a command-mode panel with
+ * manual kickoff. Left on, autorefresh keeps the MDP fetching and sending
+ * frames on its own, which the Linux display driver does not expect; when it
+ * powers the panel off (screen lock) or kicks frames itself, the MDP hangs.
+ */
+void sde_release(struct sde_fb *fb)
+{
+	if (!fb->cmd_mode || fb->pp < 0 || !fb->autorefresh)
+		return;
+	uintptr_t pp = MDSS_BASE + SDE_PP_OFF(fb->pp);
+	wr32(pp + PP_AUTOREFRESH_CONFIG, fb->pp_autoref_orig);
+	__asm__ volatile("dsb sy" ::: "memory");
+	wait_us(50000);		/* let a frame in flight finish (>2 frames at 60 Hz) */
+	fb->autorefresh = 0;
 }
